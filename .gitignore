@@ -167,3 +167,6 @@ artifacts/checkpoints/
 artifacts/runs/
 wandb/
 *.swp
+
+# macOS
+.DS_Store
