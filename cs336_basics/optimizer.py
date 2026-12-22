@@ -1,6 +1,7 @@
 """Optimizers (AdamW, Muon) and learning-rate schedules (cosine, warmup-stable-decay), all with linear warmup."""
 
 import math
+from collections import defaultdict
 from collections.abc import Callable
 
 import torch
@@ -105,23 +106,30 @@ class Muon(torch.optim.Optimizer):
                 loss = closure()
         for group in self.param_groups:
             lr, weight_decay = group["lr"], group["weight_decay"]
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                state = self.state[p]
-                if not group["use_muon"]:
-                    _adamw_update(p, state, lr, *group["betas"], group["eps"], weight_decay)
-                    continue
-                if not state:
-                    state["momentum_buffer"] = torch.zeros_like(p)
-                buf = state["momentum_buffer"]
+            params = [p for p in group["params"] if p.grad is not None]
+            if not group["use_muon"]:
+                for p in params:
+                    _adamw_update(p, self.state[p], lr, *group["betas"], group["eps"], weight_decay)
+                continue
+            # Matrices of the same shape go through Newton-Schulz as one batch. Done one at a time,
+            # the ~40 small kernel launches per matrix made the step launch-bound (38% slower than AdamW).
+            by_shape = defaultdict(list)
+            for p in params:
+                by_shape[p.shape].append(p)
+            for shape, ps in by_shape.items():
+                grads = [p.grad for p in ps]
+                for p in ps:
+                    if not self.state[p]:
+                        self.state[p]["momentum_buffer"] = torch.zeros_like(p)
+                bufs = [self.state[p]["momentum_buffer"] for p in ps]
                 # b <- mu b + g; Nesterov looks ahead: g + mu b. (Newton-Schulz normalizes the
                 # update's scale away, so plain SGD momentum is equivalent to an EMA here.)
-                buf.mul_(group["momentum"]).add_(p.grad)
-                update = p.grad.add(buf, alpha=group["momentum"]) if group["nesterov"] else buf
-                update = newton_schulz(update, group["ns_steps"])
-                p.mul_(1 - lr * weight_decay)
-                p.add_(update.to(p.dtype), alpha=-lr * 0.2 * math.sqrt(max(p.shape)))
+                torch._foreach_mul_(bufs, group["momentum"])
+                torch._foreach_add_(bufs, grads)
+                updates = torch._foreach_add(grads, bufs, alpha=group["momentum"]) if group["nesterov"] else bufs
+                orthogonal = newton_schulz(torch.stack(updates), group["ns_steps"]).to(ps[0].dtype)
+                torch._foreach_mul_(ps, 1 - lr * weight_decay)
+                torch._foreach_add_(ps, list(orthogonal.unbind(0)), alpha=-lr * 0.2 * math.sqrt(max(shape)))
         return loss
 
 

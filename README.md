@@ -23,20 +23,21 @@ protocol in [Comparing versions](#comparing-versions).
 | Version | Val loss | Perplexity | Model | Tokens | Train time | Cost | Write-up |
 |---|---|---|---|---|---|---|---|
 | v0 (`v0-baseline`) | 3.947 | 51.8 | 4 layers, d_model 512, 12.5M non-embedding params | 328M | 3.3 min, 1× B200 | ~$1 | [docs/v0-baseline.md](docs/v0-baseline.md) |
-| **v1** (`v1`) | **3.406** | 30.1 | 12 layers, d_model 768, 85.0M non-embedding params | 1.31B | 31.8 min, 1× B200 | ~$5 | [docs/v1-scale-up.md](docs/v1-scale-up.md) |
+| v1 (`v1`) | 3.406 | 30.1 | 12 layers, d_model 768, 85.0M non-embedding params | 1.31B | 31.8 min, 1× B200 | ~$5 | [docs/v1-scale-up.md](docs/v1-scale-up.md) |
+| **v2** (`v2`) | **3.346** | 28.4 | Same as v1; Muon optimizer, warmup-stable-decay schedule | 1.31B | 33.7 min, 1× B200 | ~$5 | [docs/v2-muon-wsd.md](docs/v2-muon-wsd.md) |
 
 For reference, the CS336 Spring 2026 leaderboard (45 min on 1× B200, evaluated at context 512) has a
-top 5 of 3.04–3.20. v1 used 71% of that time budget, at context 256.
+top 5 of 3.04–3.20. v2 used 75% of that time budget, at context 256.
 
 ## Roadmap
 
-These are ideas from the v0 and v1 write-ups, roughly ordered by expected gain per effort:
+These are ideas from the v0–v2 write-ups, roughly ordered by expected gain per effort:
 
 - [x] **Use more compute.** Train a GPT-2-small-sized model (~85M non-embedding params) on 1–1.5B tokens within 45 min. Expected val loss ~3.3–3.6. *(v1: 3.406 on 1.31B tokens in 32 min.)*
-- [ ] Optimizer and schedule: Muon and warmup-stable-decay (implemented in v1, not yet evaluated), then retune.
+- [x] **Optimizer and schedule:** Muon, and warmup-stable-decay with a 40% cooldown to 0. *(v2: 3.346 on the same 1.31B tokens.)*
 - [ ] Weight decay scaled to run length (v1 found 0.1 over-shrinks weights in long runs).
-- [ ] Stability for higher LRs: QK-norm, z-loss (12 × 768 diverges at LR 3e-3 through attention-logit growth).
-- [ ] Use the full 45 min (~2.1B tokens at v1's throughput).
+- [ ] Stability for higher LRs: QK-norm, z-loss (attention logits grow at AdamW 3e-3 and Muon 6e-3).
+- [ ] Use the full 45 min (~1.8B tokens at v2's throughput); WSD cooldowns can branch off one long run.
 - [ ] Context length 512.
 - [ ] Throughput, now ~23% MFU: our FlashAttention kernel is in (2–2.6× slower than PyTorch's fused one), `_foreach` optimizer updates, bigger batches.
 - [ ] Tie the input and output embeddings.
@@ -51,7 +52,7 @@ These are ideas from the v0 and v1 write-ups, roughly ordered by expected gain p
 | `cs336_basics/pretokenization_example.py` | BPE tokenizer training |
 | `cs336_basics/tokenizer.py` | `Tokenizer`: encode/decode, streaming encode, vocab/merges files |
 | `cs336_basics/tokenize_data.py` | Corpus → `uint16` token file |
-| `cs336_basics/{nn_utils,optimizer,data,serialization}.py` | Loss, grad clipping, AdamW, LR schedule, batching, checkpoints |
+| `cs336_basics/{nn_utils,optimizer,data,serialization}.py` | Loss, grad clipping, AdamW and Muon, cosine and WSD schedules, batching, checkpoints |
 | `cs336_basics/train.py` | Training loop CLI (`python -m cs336_basics.train -h`) |
 | `cs336_basics/diagnostics.py` | Per-layer diagnostics logged every 250 steps: q/k RMS, max attention logit, attention entropy, residual RMS, weight and update norms |
 | `cs336_basics/plot_logs.py` | Plot one or more runs' `log.jsonl` (curves, or `--diagnostics`) |
@@ -67,7 +68,7 @@ These are ideas from the v0 and v1 write-ups, roughly ordered by expected gain p
 This project uses [uv](https://github.com/astral-sh/uv):
 
 ```sh
-uv run pytest          # 59 pass locally; GPU tests and 2 Linux-only memory tests are skipped on macOS
+uv run pytest          # 61 pass locally; GPU tests and 2 Linux-only memory tests are skipped on macOS
 ```
 
 Training runs on Modal, not locally. Authenticate once with `uv run modal token new`.
@@ -91,7 +92,7 @@ uv run python -m cs336_basics.plot_logs artifacts/runs/<name>-log.jsonl docs/v0-
 
 Everything after `--train-args` goes to `cs336_basics.train`. That covers model size, context length,
 batch size, LR schedule, `--max-wall-minutes` and more. Every Modal job goes through a spend
-failsafe: once the estimated total reaches `BUDGET_USD` ($50, in `modal_app.py`), running jobs stop
+failsafe: once the estimated total reaches `BUDGET_USD` ($75, in `modal_app.py`), running jobs stop
 and new ones refuse to start.
 
 To use a trained model from Python:
@@ -101,7 +102,7 @@ from cs336_basics.generate import generate
 from cs336_basics.tokenizer import Tokenizer
 from cs336_basics.train import load_model
 
-model, config = load_model("artifacts/checkpoints/owt-12x768-40k.pt", device="cpu")  # v1
+model, config = load_model("artifacts/checkpoints/owt-12x768-40k-muon-wsd.pt", device="cpu")  # v2
 tok = Tokenizer.from_files("artifacts/tokenizers/owt-32k/vocab.json",
                            "artifacts/tokenizers/owt-32k/merges.txt", ["<|endoftext|>"])
 ids = generate(model, tok.encode("Scientists have discovered"), max_new_tokens=100,

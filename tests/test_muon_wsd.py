@@ -30,6 +30,29 @@ def test_muon_update_rms_matches_adamw_scale():
     assert 0.6 * 0.2 * 1e-2 < rms < 1.2 * 0.2 * 1e-2
 
 
+@pytest.mark.parametrize("nesterov", [True, False])
+def test_muon_batched_step_matches_per_matrix(nesterov):
+    # Muon batches same-shaped matrices through Newton-Schulz; check it against the one-at-a-time algorithm.
+    torch.manual_seed(0)
+    shapes = [(64, 64), (64, 64), (64, 64), (128, 64), (128, 64), (64, 128)]
+    params = [torch.nn.Parameter(torch.randn(s)) for s in shapes]
+    ref = [p.detach().clone() for p in params]
+    bufs = [torch.zeros_like(p) for p in ref]
+    lr, wd, mu = 0.02, 0.1, 0.95
+    opt = Muon(params, lr=lr, momentum=mu, nesterov=nesterov, weight_decay=wd)
+    for _ in range(3):
+        grads = [torch.randn(s) for s in shapes]
+        for p, g in zip(params, grads):
+            p.grad = g.clone()
+        opt.step()
+        for w, b, g in zip(ref, bufs, grads):
+            b.mul_(mu).add_(g)
+            update = newton_schulz(g.add(b, alpha=mu) if nesterov else b)
+            w.mul_(1 - lr * wd).add_(update.float(), alpha=-lr * 0.2 * math.sqrt(max(w.shape)))
+    for p, w in zip(params, ref):
+        torch.testing.assert_close(p.detach(), w, rtol=0, atol=1e-6)
+
+
 def test_muon_with_adamw_groups_fits_regression():
     torch.manual_seed(0)
     x = torch.randn(512, 32)

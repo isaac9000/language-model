@@ -40,7 +40,7 @@ app = modal.App(APP_NAME)
 # Spend failsafe
 # ---------------------------------------------------------------------------
 
-BUDGET_USD = 50.0
+BUDGET_USD = 75.0
 # From `modal billing rates` on 2026-12-19.
 RATES_PER_HOUR = {"cpu_core": 0.0473, "memory_gib": 0.008, "B200": 7.49, "L4": 0.74}
 # Billed time the in-job clock can't see: container startup before the function body
@@ -349,8 +349,9 @@ def spend(since: str = "2026-12-19") -> None:
     for key, cost in sorted(entries.items()):
         print(f"  {key:60s} ${cost:7.2f}")
     print(f"estimated total (failsafe ledger): ${sum(entries.values()):.2f} of ${BUDGET_USD:.0f} budget")
+    # Hourly: Modal reports only complete intervals (in UTC), so a daily report omits the current UTC day.
     report = subprocess.run(
-        ["modal", "billing", "report", "--start", since, "--json"], capture_output=True, text=True, check=True
+        ["modal", "billing", "report", "--start", since, "-r", "h", "--json"], capture_output=True, text=True, check=True
     )
     billed = sum(float(row["cost"]) for row in json.loads(report.stdout) if row["description"] == APP_NAME)
     print(f"actual Modal billing for app '{APP_NAME}' since {since}: ${billed:.2f}")

@@ -1,0 +1,24 @@
+Prompt "The city council voted on Tuesday to", temperature 0.8, top-p 0.95, seed 0, 100 new tokens.
+
+--- sample 1 (100 tokens) ---
+The city council voted on Tuesday to approve the project, which would be paid for by the state and federal governments.
+
+It would have been the first time that the federal government had a budget that was as heavily subsidized as the state was.
+
+"We have a budget that is very conservative, that's in line with the state budget," said Robert Henderson, an organizer with the Guilford Society. "This is a very conservative budget. It's not a budget for the state."
+
+The city is not the
+--- sample 2 (100 tokens) ---
+The city council voted on Tuesday to take up the motion in a room of 19 men and one woman, two women and two men.
+
+The motion was proposed by the council’s Executive Committee and approved by the city council.
+
+The vote, which was announced on Tuesday, comes amid growing concerns over the growth of the city’s debt, which has had a massive impact on the city’s finances.
+
+The debate is being watched closely by some of the city’s largest developers, and is likely to
+--- sample 3 (100 tokens) ---
+The city council voted on Tuesday to impose a $1.5-billion debt increase on taxpayers, which would cost the city $369 million in debt each year.
+
+This is what the mayor would do if he wants to keep his promise to start the $5-billion debt.
+
+"We have been in this position for many years now in terms of a debt limit increase, a debt limit increase, that is going to keep our city going for 10 years or more," said Mayor Mike Da Costa.
