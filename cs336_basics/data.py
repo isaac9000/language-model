@@ -6,11 +6,17 @@ import torch
 
 
 # Sample batch_size random windows: inputs x[i : i+m] and next-token targets x[i+1 : i+m+1].
+# Starts come from `rng` if given, else from NumPy's global random state.
 def get_batch(
-    dataset: npt.NDArray, batch_size: int, context_length: int, device: str | torch.device
+    dataset: npt.NDArray,
+    batch_size: int,
+    context_length: int,
+    device: str | torch.device,
+    rng: np.random.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # Any start in [0, n - m) has a full-length target window.
-    starts = np.random.randint(0, len(dataset) - context_length, size=batch_size)
+    high = len(dataset) - context_length
+    starts = rng.integers(0, high, size=batch_size) if rng is not None else np.random.randint(0, high, size=batch_size)
     # One fancy-indexing read of (batch, m + 1) tokens; on a memmap this only
     # touches the sampled pages instead of loading the corpus.
     offsets = np.arange(context_length + 1)

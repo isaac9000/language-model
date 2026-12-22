@@ -8,8 +8,9 @@ Everything lives on the `data` Volume:
 
 Usage (dataset is "owt" or "tinystories"):
     uv run modal run modal_app.py::test                      # full pytest suite on Linux (incl. memory tests)
+    uv run modal run modal_app.py::gpu_check                 # FlashAttention tests + benchmark on a B200
     uv run modal run --detach modal_app.py::prepare --dataset owt
-    uv run modal run --detach modal_app.py::sweep --dataset owt --lrs 1e-3,2e-3,4e-3,8e-3 --train-args "--max-iters 2500"
+    uv run modal run --detach modal_app.py::sweep --sweep-name owt-sweep --dataset owt --lrs 1e-3,2e-3,4e-3,8e-3 --train-args "--max-iters 2500"
     uv run modal run --detach modal_app.py::train --dataset owt --run-name owt-base --train-args "--lr 2e-3"
     uv run modal run modal_app.py::sample --run-name owt-base --prompt "The"
     uv run modal run modal_app.py::spend                     # live estimate + Modal's actual billing
@@ -182,6 +183,13 @@ def run_tests() -> None:
         _sh("cd /root && python -m pytest -q -p no:cacheprovider tests")
 
 
+@app.function(image=test_image, timeout=1800, **TRAIN_RES)
+def gpu_check_remote() -> None:
+    with _SpendGuard("gpu-check", TRAIN_RES):
+        _sh("cd /root && python -m pytest -q -p no:cacheprovider tests/test_flash_attention.py")
+        _sh("python -m cs336_basics.benchmark_attention")
+
+
 @app.function(image=image, volumes={VOL: volume}, timeout=6 * 3600, **PREPARE_RES)
 def prepare_remote(dataset: str) -> None:
     """Download -> train BPE -> tokenize train/valid. Each step skips work already on the Volume."""
@@ -288,6 +296,11 @@ def test() -> None:
 
 
 @app.local_entrypoint()
+def gpu_check() -> None:
+    gpu_check_remote.remote()
+
+
+@app.local_entrypoint()
 def prepare(dataset: str = "owt") -> None:
     prepare_remote.remote(dataset)
 
@@ -298,11 +311,17 @@ def train(dataset: str = "owt", run_name: str = "owt-base", train_args: str = ""
 
 
 @app.local_entrypoint()
-def sweep(dataset: str = "owt", lrs: str = "1e-3,2e-3,4e-3,8e-3", train_args: str = "--max-iters 2500") -> None:
-    """One run per peak LR, all in parallel on separate B200s (same cost as running them in sequence)."""
+def sweep(
+    sweep_name: str, dataset: str = "owt", lrs: str = "1e-3,2e-3,4e-3,8e-3", train_args: str = "--max-iters 2500"
+) -> None:
+    """One run per peak LR, named <sweep-name>-lr<lr>, all in parallel on separate B200s (same cost as in sequence).
+
+    Use a new --sweep-name for each new config: runs resume from an existing checkpoint of the same name,
+    and fail if its config differs.
+    """
     calls = {}
     for lr in lrs.split(","):
-        run_name = f"{dataset}-sweep-lr{lr}"
+        run_name = f"{sweep_name}-lr{lr}"
         calls[lr] = train_remote.spawn(dataset, run_name, shlex.split(train_args) + ["--lr", lr])
     for lr, call in calls.items():
         try:

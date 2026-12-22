@@ -47,6 +47,7 @@ line-length = 120
 
 [dependency-groups]
 dev = [
+    "matplotlib>=3.11.2",
     "modal>=1.7.1",
 ]
 

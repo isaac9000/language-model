@@ -12,6 +12,11 @@ from einops import einsum, rearrange
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
 
+try:
+    from cs336_basics.flash_attention import flash_attention
+except ImportError:  # Triton only ships with Linux CUDA builds of PyTorch (not on macOS)
+    flash_attention = None
+
 
 # Bias-free linear layer y = W x, like nn.Linear but without a bias term.
 class Linear(nn.Module):
@@ -148,12 +153,14 @@ class RotaryPositionalEmbedding(nn.Module):
 
 # Causal multi-head self-attention.
 # MHSA(x) = W_O · Concat_h Attention(W_Q x, W_K x, W_V x).
+# On CUDA it uses the fused Triton FlashAttention kernel unless use_flash=False.
 class MultiHeadSelfAttention(nn.Module):
     def __init__(
         self,
         d_model: int,
         num_heads: int,
         rope: RotaryPositionalEmbedding | None = None,
+        use_flash: bool = True,
         device=None,
         dtype=None,
     ):
@@ -168,6 +175,7 @@ class MultiHeadSelfAttention(nn.Module):
         self.v_proj = Linear(d_model, d_model, device=device, dtype=dtype)
         self.output_proj = Linear(d_model, d_model, device=device, dtype=dtype)  # W_O
         self.rope = rope
+        self.use_flash = use_flash
 
     def forward(
         self,
@@ -190,9 +198,14 @@ class MultiHeadSelfAttention(nn.Module):
             q = self.rope(q, tp)
             k = self.rope(k, tp)
 
-        # Causal mask: lower-triangular True lets query i attend only to keys j <= i.
-        causal = torch.tril(torch.ones(seq, seq, dtype=torch.bool, device=x.device))
-        out = scaled_dot_product_attention(q, k, v, mask=causal)
+        if self.use_flash and flash_attention is not None and x.is_cuda:
+            # The kernel needs one dtype. Under autocast, RoPE's fp32 tables promote q and k to
+            # fp32 while v stays bf16; the naive path's einsum casts them back to bf16 the same way.
+            out = flash_attention(q.to(v.dtype), k.to(v.dtype), v)
+        else:
+            # Causal mask: lower-triangular True lets query i attend only to keys j <= i.
+            causal = torch.tril(torch.ones(seq, seq, dtype=torch.bool, device=x.device))
+            out = scaled_dot_product_attention(q, k, v, mask=causal)
         # Concatenate heads back into d_model and apply the output projection W_O.
         return self.output_proj(rearrange(out, "... h seq d -> ... seq (h d)"))
 
@@ -207,12 +220,15 @@ class TransformerBlock(nn.Module):
         num_heads: int,
         d_ff: int,
         rope: RotaryPositionalEmbedding | None = None,
+        use_flash: bool = True,
         device=None,
         dtype=None,
     ):
         super().__init__()
         self.ln1 = RMSNorm(d_model, device=device, dtype=dtype)  # pre-norm for attention
-        self.attn = MultiHeadSelfAttention(d_model, num_heads, rope=rope, device=device, dtype=dtype)
+        self.attn = MultiHeadSelfAttention(
+            d_model, num_heads, rope=rope, use_flash=use_flash, device=device, dtype=dtype
+        )
         self.ln2 = RMSNorm(d_model, device=device, dtype=dtype)  # pre-norm for feed-forward
         self.ffn = SwiGLU(d_model, d_ff, device=device, dtype=dtype)
 
@@ -240,6 +256,7 @@ class TransformerLM(nn.Module):
         num_heads: int,
         d_ff: int,
         rope_theta: float,
+        use_flash: bool = True,
         device=None,
         dtype=None,
     ):
@@ -251,7 +268,7 @@ class TransformerLM(nn.Module):
         rope = RotaryPositionalEmbedding(rope_theta, d_model // num_heads, context_length, device=device)
         self.layers = nn.ModuleList(
             [
-                TransformerBlock(d_model, num_heads, d_ff, rope=rope, device=device, dtype=dtype)
+                TransformerBlock(d_model, num_heads, d_ff, rope=rope, use_flash=use_flash, device=device, dtype=dtype)
                 for _ in range(num_layers)
             ]
         )

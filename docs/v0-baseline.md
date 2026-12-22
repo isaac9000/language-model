@@ -57,7 +57,7 @@ test, which is expected to fail.
 uv run pytest                                                         # local unit tests
 uv run modal run modal_app.py::test                                   # full suite on Linux
 uv run modal run --detach modal_app.py::prepare --dataset owt         # download + BPE + tokenize (~15 min)
-uv run modal run --detach modal_app.py::sweep --dataset owt \
+uv run modal run --detach modal_app.py::sweep --sweep-name owt-sweep --dataset owt \
     --lrs 1e-3,2e-3,4e-3,8e-3 --train-args "--max-iters 2500 --final-eval-tokens 10000000"
 uv run modal run --detach modal_app.py::train --dataset owt --run-name owt-base \
     --train-args "--lr 3e-3 --max-iters 10000"
