@@ -1,0 +1,28 @@
+Prompt "The city council voted on Tuesday to", temperature 0.8, top-p 0.95, seed 0, 100 new tokens.
+
+--- sample 1 (100 tokens) ---
+The city council voted on Tuesday to approve the $10 million contract.
+
+“The City and the City are committed to bringing a full human services foundation to the city and working with the local community to bring the best into the city,” councilman Frank O’Connor said.
+
+The $10 million contract covers a total of $24 million in new aid and services, including the $15.8 million the city will provide to the city.
+
+“This is an incredibly high-end facility, and we don’
+--- sample 2 (100 tokens) ---
+The city council voted on Tuesday to take up the motion in a unanimous vote.
+
+"We hope the committee will have a unanimous vote, but it is my concern that it will be too late to decide the matter," councilman John Barrow said in a statement.
+
+"As a city, we have a responsibility to act, and to offer the complete and unwavering support to the families of those who died."
+
+The council voted on Thursday to hold the motion for the motion.
+
+The motion was
+--- sample 3 (100 tokens) ---
+The city council voted on Tuesday to impose a $1.5-million fine, effective immediately, to help complete the construction of the new towers.
+
+"The city has already agreed to a $1.5-million fine, effective immediately, to help complete the construction of the towers," the city said in a news release.
+
+The judge in the case also rejected the city's argument that the town is not in violation of the city's structure standards.
+
+When the judge ruled that the town should make the

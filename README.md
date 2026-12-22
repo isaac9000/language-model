@@ -22,21 +22,24 @@ protocol in [Comparing versions](#comparing-versions).
 
 | Version | Val loss | Perplexity | Model | Tokens | Train time | Cost | Write-up |
 |---|---|---|---|---|---|---|---|
-| **v0** (`v0-baseline`) | **3.947** | 51.8 | 4 layers, d_model 512, 12.5M non-embedding params | 328M | 3.3 min, 1× B200 | ~$1 | [docs/v0-baseline.md](docs/v0-baseline.md) |
+| v0 (`v0-baseline`) | 3.947 | 51.8 | 4 layers, d_model 512, 12.5M non-embedding params | 328M | 3.3 min, 1× B200 | ~$1 | [docs/v0-baseline.md](docs/v0-baseline.md) |
+| **v1** (`v1`) | **3.406** | 30.1 | 12 layers, d_model 768, 85.0M non-embedding params | 1.31B | 31.8 min, 1× B200 | ~$5 | [docs/v1-scale-up.md](docs/v1-scale-up.md) |
 
 For reference, the CS336 Spring 2026 leaderboard (45 min on 1× B200, evaluated at context 512) has a
-top 5 of 3.04–3.20. v0 used about 7% of that time budget.
+top 5 of 3.04–3.20. v1 used 71% of that time budget, at context 256.
 
 ## Roadmap
 
-These are ideas from the v0 write-up, roughly ordered by expected gain per effort:
+These are ideas from the v0 and v1 write-ups, roughly ordered by expected gain per effort:
 
-- [ ] **Use more compute.** Train a GPT-2-small-sized model (~85M non-embedding params) on 1–1.5B tokens within 45 min. Expected val loss ~3.3–3.6.
+- [x] **Use more compute.** Train a GPT-2-small-sized model (~85M non-embedding params) on 1–1.5B tokens within 45 min. Expected val loss ~3.3–3.6. *(v1: 3.406 on 1.31B tokens in 32 min.)*
+- [ ] Optimizer and schedule: Muon and warmup-stable-decay (implemented in v1, not yet evaluated), then retune.
+- [ ] Weight decay scaled to run length (v1 found 0.1 over-shrinks weights in long runs).
+- [ ] Stability for higher LRs: QK-norm, z-loss (12 × 768 diverges at LR 3e-3 through attention-logit growth).
+- [ ] Use the full 45 min (~2.1B tokens at v1's throughput).
 - [ ] Context length 512.
+- [ ] Throughput, now ~23% MFU: our FlashAttention kernel is in (2–2.6× slower than PyTorch's fused one), `_foreach` optimizer updates, bigger batches.
 - [ ] Tie the input and output embeddings.
-- [ ] Throughput, currently ~16% MFU: a fused attention kernel, `_foreach` AdamW, bigger batches.
-- [ ] Optimizer and schedule: warmup-stable-decay, Muon, retune at the new scale.
-- [ ] Stability for higher LRs: QK-norm, z-loss.
 - [ ] Ideas from the [modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt) speedrun.
 
 ## Repo layout
@@ -44,11 +47,15 @@ These are ideas from the v0 write-up, roughly ordered by expected gain per effor
 | Path | What it is |
 |---|---|
 | `cs336_basics/transformer.py` | Model: RMSNorm, SwiGLU, RoPE, causal multi-head attention, pre-norm blocks, `TransformerLM` |
+| `cs336_basics/flash_attention.py` | Causal FlashAttention-2 forward + backward in Triton, used on CUDA (`--no-flash` for the naive path) |
 | `cs336_basics/pretokenization_example.py` | BPE tokenizer training |
 | `cs336_basics/tokenizer.py` | `Tokenizer`: encode/decode, streaming encode, vocab/merges files |
 | `cs336_basics/tokenize_data.py` | Corpus → `uint16` token file |
 | `cs336_basics/{nn_utils,optimizer,data,serialization}.py` | Loss, grad clipping, AdamW, LR schedule, batching, checkpoints |
 | `cs336_basics/train.py` | Training loop CLI (`python -m cs336_basics.train -h`) |
+| `cs336_basics/diagnostics.py` | Per-layer diagnostics logged every 250 steps: q/k RMS, max attention logit, attention entropy, residual RMS, weight and update norms |
+| `cs336_basics/plot_logs.py` | Plot one or more runs' `log.jsonl` (curves, or `--diagnostics`) |
+| `cs336_basics/benchmark_attention.py` | Attention forward + backward timing: naive vs FlashAttention |
 | `cs336_basics/generate.py` | Sampling CLI and `generate()` |
 | `modal_app.py` | Remote pipeline on [Modal](https://modal.com): data prep, LR sweeps, training, sampling, spend tracking |
 | `artifacts/tokenizers/` | Trained tokenizers (`owt-32k` is the one the model uses) |
@@ -60,7 +67,7 @@ These are ideas from the v0 write-up, roughly ordered by expected gain per effor
 This project uses [uv](https://github.com/astral-sh/uv):
 
 ```sh
-uv run pytest          # 46 pass locally; 2 Linux-only memory tests are skipped on macOS
+uv run pytest          # 59 pass locally; GPU tests and 2 Linux-only memory tests are skipped on macOS
 ```
 
 Training runs on Modal, not locally. Authenticate once with `uv run modal token new`.
@@ -69,14 +76,17 @@ Training runs on Modal, not locally. Authenticate once with `uv run modal token 
 
 ```sh
 uv run modal run modal_app.py::test                                    # full test suite on Linux
+uv run modal run modal_app.py::gpu_check                               # FlashAttention tests + benchmark on a B200
 uv run modal run --detach modal_app.py::prepare --dataset owt          # download + tokenizer + tokenize (~16 min, once)
-uv run modal run --detach modal_app.py::sweep --dataset owt \
+uv run modal run --detach modal_app.py::sweep --sweep-name <name> --dataset owt \
     --lrs 1e-3,2e-3,4e-3 --train-args "--max-iters 2500"               # short parallel LR sweep
 uv run modal run --detach modal_app.py::train --dataset owt \
     --run-name <name> --train-args "--lr 3e-3 --max-iters 10000"       # full run
 uv run modal run modal_app.py::sample --run-name <name> --prompt "..."
 uv run modal run modal_app.py::spend                                   # spend so far
 uv run modal volume get data runs/<name>/ckpt.pt artifacts/checkpoints/<name>.pt
+uv run modal volume get data runs/<name>/log.jsonl artifacts/runs/<name>-log.jsonl
+uv run python -m cs336_basics.plot_logs artifacts/runs/<name>-log.jsonl docs/v0-baseline-log.jsonl -o curves.png
 ```
 
 Everything after `--train-args` goes to `cs336_basics.train`. That covers model size, context length,
@@ -91,7 +101,7 @@ from cs336_basics.generate import generate
 from cs336_basics.tokenizer import Tokenizer
 from cs336_basics.train import load_model
 
-model, config = load_model("artifacts/checkpoints/owt-base.pt", device="cpu")
+model, config = load_model("artifacts/checkpoints/owt-12x768-40k.pt", device="cpu")  # v1
 tok = Tokenizer.from_files("artifacts/tokenizers/owt-32k/vocab.json",
                            "artifacts/tokenizers/owt-32k/merges.txt", ["<|endoftext|>"])
 ids = generate(model, tok.encode("Scientists have discovered"), max_new_tokens=100,
