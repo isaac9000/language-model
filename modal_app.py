@@ -40,7 +40,7 @@ app = modal.App(APP_NAME)
 # Spend failsafe
 # ---------------------------------------------------------------------------
 
-BUDGET_USD = 75.0
+BUDGET_USD = 100.0
 # From `modal billing rates` on 2026-12-19.
 RATES_PER_HOUR = {"cpu_core": 0.0473, "memory_gib": 0.008, "B200": 7.49, "L4": 0.74}
 # Billed time the in-job clock can't see: container startup before the function body

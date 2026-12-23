@@ -1,0 +1,24 @@
+Prompt "The city council voted on Tuesday to", temperature 0.8, top-p 0.95, seed 0, 100 new tokens.
+
+--- sample 1 (100 tokens) ---
+The city council voted on Tuesday to approve the bill, which would allow drivers to stop cars within 10 miles of their destination without a fine, but not by a traffic violation.
+
+“We will not allow the drivers to stop themselves,” councilmember Frank O’Brien said.
+
+He said he will introduce legislation to allow the city to ban drivers from driving without a fine and to allow drivers to get into the control of the vehicle.
+
+“It is a clear step forward in the city’s efforts to protect drivers
+--- sample 2 (100 tokens) ---
+The city council voted on Tuesday to take a one-year hold on the work of the city's new traffic plan.
+
+The plan, which is called the "Project Zero" and would have approved the full cost of the project and hundreds of thousands of dollars in public money, calls for a $5 billion dollar reconstruction of the city, and $1 billion in "market-rate" assistance from the federal government.
+
+The U.S. Department of Transportation said the project would cost about $5 billion.
+
+
+--- sample 3 (100 tokens) ---
+The city council voted on Tuesday to impose a $1.5-million fine on the accused, who was driving to the grocery store with his girlfriend when he was shot and killed.
+
+The police officer who shot and killed the young man who called 911 said he was in his 30s. The officer, who was driving, told the victim that he would use his car to get away from the shooting.
+
+Freshman Safire, a five-year student at St. Cloud State University, told the police officer

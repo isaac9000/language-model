@@ -10,7 +10,7 @@ import math
 from collections import defaultdict
 
 import torch
-from einops import einsum, rearrange
+from einops import einsum
 
 from cs336_basics.transformer import TransformerLM, softmax
 
@@ -22,24 +22,26 @@ def _rms(x: torch.Tensor) -> float:
 @torch.no_grad()
 def activation_stats(model: TransformerLM, ids: torch.Tensor) -> dict[str, float]:
     """Per layer: q/k RMS, max |logit| over unmasked positions, mean attention entropy (nats),
-    and the RMS of the residual stream after the block."""
+    and the RMS of the residual stream after the block; with gated attention, the mean gate value."""
     seq = ids.shape[-1]
     positions = torch.arange(seq, device=ids.device)
     causal = torch.tril(torch.ones(seq, seq, dtype=torch.bool, device=ids.device))
     stats = {}
     x = model.token_embeddings(ids)
+    v_first = None
     for i, layer in enumerate(model.layers):
         attn = layer.attn
         h = layer.ln1(x)
-        q = rearrange(attn.q_proj(h), "... seq (h d) -> ... h seq d", h=attn.num_heads)
-        k = rearrange(attn.k_proj(h), "... seq (h d) -> ... h seq d", h=attn.num_heads)
-        if attn.rope is not None:
-            q, k = attn.rope(q, positions), attn.rope(k, positions)
+        q, k = attn.qk(h, positions)
         scores = einsum(q, k, "... q d, ... k d -> ... q k") / math.sqrt(attn.d_k)
         probs = softmax(scores.masked_fill(~causal, float("-inf")), dim=-1)
         # xlogy(0, 0) = 0, so masked keys add nothing to -sum p log p.
         entropy = -torch.special.xlogy(probs, probs).sum(-1)
-        x = layer(x, positions)
+        # Same layer loop as TransformerLM.forward, including the value residual.
+        if model.value_residual and i == 0:
+            x, v_first = layer(x, positions, return_v=True)
+        else:
+            x = layer(x, positions, v_first=v_first)
         stats |= {
             f"layer{i}/q_rms": _rms(q),
             f"layer{i}/k_rms": _rms(k),
@@ -47,6 +49,8 @@ def activation_stats(model: TransformerLM, ids: torch.Tensor) -> dict[str, float
             f"layer{i}/attn_entropy": entropy.mean().item(),
             f"layer{i}/resid_rms": _rms(x),
         }
+        if attn.gate_proj is not None:
+            stats[f"layer{i}/gate_mean"] = torch.sigmoid(attn.gate_proj(h)).mean().item()
     return stats
 
 

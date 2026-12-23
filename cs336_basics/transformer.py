@@ -154,6 +154,15 @@ class RotaryPositionalEmbedding(nn.Module):
 # Causal multi-head self-attention.
 # MHSA(x) = W_O · Concat_h Attention(W_Q x, W_K x, W_V x).
 # On CUDA it uses the fused Triton FlashAttention kernel unless use_flash=False.
+#
+# Optional, all off by default:
+# - qk_norm: RMSNorm each head's query and key over d_k before RoPE (Dehghani et al. 2023), which
+#   bounds the attention logits by the norms' learned gains instead of letting them drift with the weights.
+# - attn_gate: head-wise gated attention (Qiu et al. 2025): each head's output is scaled by
+#   sigmoid(w_h · x) before W_O, so a head can switch itself off instead of having to spread its
+#   softmax weight over the context or park it on one token.
+# - v_first (value residual, Zhou et al. 2024): mix the first layer's values into this layer's,
+#   v <- (v + v_first) / 2. Pass return_v=True to get this layer's own values back.
 class MultiHeadSelfAttention(nn.Module):
     def __init__(
         self,
@@ -161,6 +170,8 @@ class MultiHeadSelfAttention(nn.Module):
         num_heads: int,
         rope: RotaryPositionalEmbedding | None = None,
         use_flash: bool = True,
+        qk_norm: bool = False,
+        attn_gate: bool = False,
         device=None,
         dtype=None,
     ):
@@ -176,27 +187,46 @@ class MultiHeadSelfAttention(nn.Module):
         self.output_proj = Linear(d_model, d_model, device=device, dtype=dtype)  # W_O
         self.rope = rope
         self.use_flash = use_flash
+        # Gains of size d_k, shared across heads.
+        self.q_norm = RMSNorm(self.d_k, device=device, dtype=dtype) if qk_norm else None
+        self.k_norm = RMSNorm(self.d_k, device=device, dtype=dtype) if qk_norm else None
+        # One gate logit per head, from the same (normalized) input as Q/K/V.
+        self.gate_proj = Linear(d_model, num_heads, device=device, dtype=dtype) if attn_gate else None
+
+    def qk(
+        self,
+        x: Float[Tensor, "... seq d_model"],
+        token_positions: Int[Tensor, "... seq"] | None = None,
+    ) -> tuple[Float[Tensor, "... h seq d_k"], Float[Tensor, "... h seq d_k"]]:
+        """Per-head queries and keys, as the attention scores use them (after QK-norm and RoPE)."""
+        # Project, then split the d_model axis into (head, d_k). The head axis
+        # becomes a batch dim so attention runs independently per head.
+        q = rearrange(self.q_proj(x), "... seq (h d) -> ... h seq d", h=self.num_heads)
+        k = rearrange(self.k_proj(x), "... seq (h d) -> ... h seq d", h=self.num_heads)
+        if self.q_norm is not None:
+            q, k = self.q_norm(q), self.k_norm(k)
+        if self.rope is not None:
+            # Default to positions 0..seq-1 when the caller doesn't supply them.
+            if token_positions is None:
+                token_positions = torch.arange(x.shape[-2], device=x.device)
+            tp = token_positions.unsqueeze(-2)  # add head axis so RoPE broadcasts over heads
+            # RoPE is applied to queries and keys only, not values.
+            q = self.rope(q, tp)
+            k = self.rope(k, tp)
+        return q, k
 
     def forward(
         self,
         x: Float[Tensor, "... seq d_model"],
         token_positions: Int[Tensor, "... seq"] | None = None,
-    ) -> Float[Tensor, "... seq d_model"]:
+        v_first: Float[Tensor, "... h seq d_k"] | None = None,
+        return_v: bool = False,
+    ):
         seq = x.shape[-2]
-        # Project, then split the d_model axis into (head, d_k). The head axis
-        # becomes a batch dim so attention runs independently per head.
-        q = rearrange(self.q_proj(x), "... seq (h d) -> ... h seq d", h=self.num_heads)
-        k = rearrange(self.k_proj(x), "... seq (h d) -> ... h seq d", h=self.num_heads)
-        v = rearrange(self.v_proj(x), "... seq (h d) -> ... h seq d", h=self.num_heads)
-
-        if self.rope is not None:
-            # Default to positions 0..seq-1 when the caller doesn't supply them.
-            if token_positions is None:
-                token_positions = torch.arange(seq, device=x.device)
-            tp = token_positions.unsqueeze(-2)  # add head axis so RoPE broadcasts over heads
-            # RoPE is applied to queries and keys only, not values.
-            q = self.rope(q, tp)
-            k = self.rope(k, tp)
+        q, k = self.qk(x, token_positions)
+        v = own_v = rearrange(self.v_proj(x), "... seq (h d) -> ... h seq d", h=self.num_heads)
+        if v_first is not None:
+            v = 0.5 * (v + v_first)
 
         if self.use_flash and flash_attention is not None and x.is_cuda:
             # The kernel needs one dtype. Under autocast, RoPE's fp32 tables promote q and k to
@@ -206,8 +236,12 @@ class MultiHeadSelfAttention(nn.Module):
             # Causal mask: lower-triangular True lets query i attend only to keys j <= i.
             causal = torch.tril(torch.ones(seq, seq, dtype=torch.bool, device=x.device))
             out = scaled_dot_product_attention(q, k, v, mask=causal)
+        if self.gate_proj is not None:
+            gate = torch.sigmoid(self.gate_proj(x))
+            out = out * rearrange(gate, "... seq h -> ... h seq 1")
         # Concatenate heads back into d_model and apply the output projection W_O.
-        return self.output_proj(rearrange(out, "... h seq d -> ... seq (h d)"))
+        out = self.output_proj(rearrange(out, "... h seq d -> ... seq (h d)"))
+        return (out, own_v) if return_v else out
 
 
 # Pre-norm Transformer block.
@@ -221,14 +255,17 @@ class TransformerBlock(nn.Module):
         d_ff: int,
         rope: RotaryPositionalEmbedding | None = None,
         use_flash: bool = True,
+        qk_norm: bool = False,
+        attn_gate: bool = False,
         device=None,
         dtype=None,
     ):
         super().__init__()
         self.ln1 = RMSNorm(d_model, device=device, dtype=dtype)  # pre-norm for attention
         self.attn = MultiHeadSelfAttention(
-            d_model, num_heads, rope=rope, use_flash=use_flash, device=device, dtype=dtype
-        )
+            d_model, num_heads, rope=rope, use_flash=use_flash, qk_norm=qk_norm, attn_gate=attn_gate,
+            device=device, dtype=dtype,
+        )  # fmt: skip
         self.ln2 = RMSNorm(d_model, device=device, dtype=dtype)  # pre-norm for feed-forward
         self.ffn = SwiGLU(d_model, d_ff, device=device, dtype=dtype)
 
@@ -236,16 +273,26 @@ class TransformerBlock(nn.Module):
         self,
         x: Float[Tensor, "... seq d_model"],
         token_positions: Int[Tensor, "... seq"] | None = None,
-    ) -> Float[Tensor, "... seq d_model"]:
-        # Sub-layer 1: x + MHSA(RMSNorm(x)).
-        x = x + self.attn(self.ln1(x), token_positions)
+        v_first: Float[Tensor, "... h seq d_k"] | None = None,
+        return_v: bool = False,
+    ):
+        # Sub-layer 1: x + MHSA(RMSNorm(x)). (v_first / return_v: value residual, see MultiHeadSelfAttention.)
+        attn_out = self.attn(self.ln1(x), token_positions, v_first=v_first, return_v=return_v)
+        if return_v:
+            attn_out, v = attn_out
+        x = x + attn_out
         # Sub-layer 2: x + FFN(RMSNorm(x)).
         x = x + self.ffn(self.ln2(x))
-        return x
+        return (x, v) if return_v else x
 
 
 # The full language model:
 # embedding -> num_layers Transformer blocks -> final RMSNorm -> LM head (logits).
+#
+# Optional, all off by default: qk_norm and attn_gate (see MultiHeadSelfAttention); value_residual,
+# where every layer after the first mixes the first layer's values into its own (ResFormer,
+# Zhou et al. 2024); and logit_softcap c > 0, which squashes the output logits to c * tanh(logits / c)
+# (Gemma 2), so no logit can exceed c in magnitude.
 class TransformerLM(nn.Module):
     def __init__(
         self,
@@ -257,18 +304,34 @@ class TransformerLM(nn.Module):
         d_ff: int,
         rope_theta: float,
         use_flash: bool = True,
+        qk_norm: bool = False,
+        attn_gate: bool = False,
+        value_residual: bool = False,
+        logit_softcap: float = 0.0,
         device=None,
         dtype=None,
     ):
         super().__init__()
         self.context_length = context_length
+        self.value_residual = value_residual
+        self.logit_softcap = logit_softcap
         self.token_embeddings = Embedding(vocab_size, d_model, device=device, dtype=dtype)
         # One shared RoPE module (sized to the per-head dim) reused by every layer,
         # so the cos/sin buffers are computed once.
         rope = RotaryPositionalEmbedding(rope_theta, d_model // num_heads, context_length, device=device)
         self.layers = nn.ModuleList(
             [
-                TransformerBlock(d_model, num_heads, d_ff, rope=rope, use_flash=use_flash, device=device, dtype=dtype)
+                TransformerBlock(
+                    d_model,
+                    num_heads,
+                    d_ff,
+                    rope=rope,
+                    use_flash=use_flash,
+                    qk_norm=qk_norm,
+                    attn_gate=attn_gate,
+                    device=device,
+                    dtype=dtype,
+                )
                 for _ in range(num_layers)
             ]
         )
@@ -280,7 +343,15 @@ class TransformerLM(nn.Module):
         # Absolute token positions 0..seq-1, passed down so each block applies RoPE.
         positions = torch.arange(seq, device=in_indices.device)
         x = self.token_embeddings(in_indices)
-        for layer in self.layers:
-            x = layer(x, positions)
+        v_first = None
+        for i, layer in enumerate(self.layers):
+            if self.value_residual and i == 0:
+                x, v_first = layer(x, positions, return_v=True)
+            else:
+                x = layer(x, positions, v_first=v_first)
         # Final RMSNorm then unembed to per-token vocab logits (unnormalized).
-        return self.lm_head(self.ln_final(x))
+        logits = self.lm_head(self.ln_final(x))
+        if self.logit_softcap:
+            # In fp32: under bf16 autocast, tanh of bf16 logits would lose most of their precision near the cap.
+            logits = self.logit_softcap * torch.tanh(logits.float() / self.logit_softcap)
+        return logits

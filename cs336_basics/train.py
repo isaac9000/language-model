@@ -32,6 +32,9 @@ from cs336_basics.transformer import TransformerLM
 
 # Keys of the run config that define the architecture (used to rebuild the model at load time).
 MODEL_KEYS = ("vocab_size", "context_length", "d_model", "num_layers", "num_heads", "d_ff", "rope_theta")
+# Optional architecture changes, off by default. Checkpoints from before they existed lack these keys,
+# and load with the defaults.
+ARCH_FLAG_KEYS = ("qk_norm", "attn_gate", "value_residual", "logit_softcap")
 # Run config keys that don't change the trained weights, so they may differ when resuming.
 # Every other key must match the checkpoint's config.
 RESUME_SAFE_KEYS = {
@@ -59,6 +62,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--num-heads", type=int, default=16)
     p.add_argument("--d-ff", type=int, default=1344)
     p.add_argument("--rope-theta", type=float, default=10000.0)
+    p.add_argument("--qk-norm", action="store_true", help="RMSNorm each head's queries and keys before RoPE")
+    p.add_argument("--attn-gate", action="store_true", help="head-wise sigmoid gate on each attention head's output")
+    p.add_argument("--value-residual", action="store_true", help="mix layer 1's values into every later layer's")
+    p.add_argument("--logit-softcap", type=float, default=0.0, help="logits -> c * tanh(logits / c) (0 = off)")
     # Optimization
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--max-iters", type=int, default=10000)
@@ -76,6 +83,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )  # fmt: skip
     p.add_argument("--decay-frac", type=float, default=0.2, help="wsd: fraction of max-iters spent in the cooldown")
     p.add_argument("--weight-decay", type=float, default=0.1)
+    p.add_argument(
+        "--embed-lr-mult", type=float, default=1.0,
+        help="token embedding LR = lr x this (its decoupled weight decay scales with it too, unless --no-embed-wd)",
+    )  # fmt: skip
+    p.add_argument("--no-embed-wd", action="store_true", help="no weight decay on the token embedding")
     p.add_argument("--beta1", type=float, default=0.9)
     p.add_argument("--beta2", type=float, default=0.95)
     p.add_argument("--eps", type=float, default=1e-8)
@@ -113,7 +125,12 @@ def default_device() -> str:
 
 def build_model(config: dict, device: str) -> TransformerLM:
     # Checkpoints from before --no-flash existed use the default (flash on CUDA).
-    return TransformerLM(**{k: config[k] for k in MODEL_KEYS}, use_flash=not config.get("no_flash"), device=device)
+    return TransformerLM(
+        **{k: config[k] for k in MODEL_KEYS},
+        **{k: config[k] for k in ARCH_FLAG_KEYS if k in config},
+        use_flash=not config.get("no_flash"),
+        device=device,
+    )
 
 
 def load_model(checkpoint_path: str, device: str | None = None) -> tuple[TransformerLM, dict]:
@@ -196,12 +213,21 @@ def main(argv: list[str] | None = None) -> dict:
     num_embedding = model.token_embeddings.weight.numel() + model.lm_head.weight.numel()
     print(f"parameters: {num_params / 1e6:.1f}M total, {(num_params - num_embedding) / 1e6:.1f}M non-embedding")
 
-    # No weight decay on 1-D parameters (RMSNorm gains); decay all weight matrices.
-    decay = [p for p in model.parameters() if p.dim() >= 2]
+    # No weight decay on 1-D parameters (RMSNorm gains); decay all weight matrices. The token embedding
+    # gets its own group so its LR (lr_mult, applied each step below) and weight decay can be set separately.
+    embed = model.token_embeddings.weight
+    decay = [p for p in model.parameters() if p.dim() >= 2 and p is not embed]
     no_decay = [p for p in model.parameters() if p.dim() < 2]
+    embed_group = {
+        "params": [embed], "weight_decay": 0.0 if args.no_embed_wd else args.weight_decay, "lr_mult": args.embed_lr_mult,
+    }  # fmt: skip
     if args.optimizer == "adamw":
         optimizer = AdamW(
-            [{"params": decay, "weight_decay": args.weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
+            [
+                {"params": decay, "weight_decay": args.weight_decay},
+                embed_group,
+                {"params": no_decay, "weight_decay": 0.0},
+            ],
             lr=args.lr,
             betas=(args.beta1, args.beta2),
             eps=args.eps,
@@ -216,6 +242,7 @@ def main(argv: list[str] | None = None) -> dict:
                 {"params": hidden, "weight_decay": args.weight_decay},
                 {"params": [p for p in decay if id(p) not in hidden_ids], "weight_decay": args.weight_decay,
                  "use_muon": False},
+                {**embed_group, "use_muon": False},
                 {"params": no_decay, "weight_decay": 0.0, "use_muon": False},
             ],
             lr=args.lr,
@@ -282,7 +309,7 @@ def main(argv: list[str] | None = None) -> dict:
         else:
             lr = get_lr_cosine_schedule(it, args.lr, args.min_lr, args.warmup_iters, args.max_iters)
         for group in optimizer.param_groups:
-            group["lr"] = lr
+            group["lr"] = lr * group.get("lr_mult", 1.0)
 
         # Each step's batch depends only on (seed, step), so a resumed run picks up the same
         # data sequence instead of replaying it from the start.

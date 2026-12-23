@@ -24,24 +24,27 @@ protocol in [Comparing versions](#comparing-versions).
 |---|---|---|---|---|---|---|---|
 | v0 (`v0-baseline`) | 3.947 | 51.8 | 4 layers, d_model 512, 12.5M non-embedding params | 328M | 3.3 min, 1× B200 | ~$1 | [docs/v0-baseline.md](docs/v0-baseline.md) |
 | v1 (`v1`) | 3.406 | 30.1 | 12 layers, d_model 768, 85.0M non-embedding params | 1.31B | 31.8 min, 1× B200 | ~$5 | [docs/v1-scale-up.md](docs/v1-scale-up.md) |
-| **v2** (`v2`) | **3.346** | 28.4 | Same as v1; Muon optimizer, warmup-stable-decay schedule | 1.31B | 33.7 min, 1× B200 | ~$5 | [docs/v2-muon-wsd.md](docs/v2-muon-wsd.md) |
+| v2 (`v2`) | 3.346 | 28.4 | Same as v1; Muon optimizer, warmup-stable-decay schedule | 1.31B | 33.7 min, 1× B200 | ~$5 | [docs/v2-muon-wsd.md](docs/v2-muon-wsd.md) |
+| **v3** | **3.338** | 28.2 | Same as v2 plus QK-norm; LR 3e-3; token embedding LR 4.5e-2, no weight decay | 1.31B | 34.9 min, 1× B200 | ~$6 | [docs/v3-embeddings-qknorm.md](docs/v3-embeddings-qknorm.md) |
 
 For reference, the CS336 Spring 2026 leaderboard (45 min on 1× B200, evaluated at context 512) has a
-top 5 of 3.04–3.20. v2 used 75% of that time budget, at context 256.
+top 5 of 3.04–3.20. v3 used 78% of that time budget, at context 256.
 
 ## Roadmap
 
-These are ideas from the v0–v2 write-ups, roughly ordered by expected gain per effort:
+These are ideas from the v0–v3 write-ups, roughly ordered by expected gain per effort:
 
 - [x] **Use more compute.** Train a GPT-2-small-sized model (~85M non-embedding params) on 1–1.5B tokens within 45 min. Expected val loss ~3.3–3.6. *(v1: 3.406 on 1.31B tokens in 32 min.)*
 - [x] **Optimizer and schedule:** Muon, and warmup-stable-decay with a 40% cooldown to 0. *(v2: 3.346 on the same 1.31B tokens.)*
 - [ ] Weight decay scaled to run length (v1 found 0.1 over-shrinks weights in long runs).
-- [ ] Stability for higher LRs: QK-norm, z-loss (attention logits grow at AdamW 3e-3 and Muon 6e-3).
+- [x] **Per-group learning rates:** the token embedding gets 15–30× the peak LR and no weight decay; layer 0's attention stops being uniform. *(v3; −0.034 at 10k.)*
+- [x] **QK-norm** (with LR 3e-3). *(v3: 0.060 better than v2 at 10k combined with the embedding fix, but only 0.008 at 40k; the higher LR doesn't carry over to 40k steps.)*
+- [ ] The embedding fix + QK-norm at LR 1.5e-3 for 40k steps, without the LR change that didn't carry over.
 - [ ] Use the full 45 min (~1.8B tokens at v2's throughput); WSD cooldowns can branch off one long run.
 - [ ] Context length 512.
 - [ ] Throughput, now ~23% MFU: our FlashAttention kernel is in (2–2.6× slower than PyTorch's fused one), `_foreach` optimizer updates, bigger batches.
 - [ ] Tie the input and output embeddings.
-- [ ] Ideas from the [modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt) speedrun.
+- [ ] Ideas from the [modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt) speedrun. *(v3 tried logit soft-capping and value residual: no gain alone; gated attention: −0.008 at 10k.)*
 
 ## Repo layout
 
@@ -68,7 +71,7 @@ These are ideas from the v0–v2 write-ups, roughly ordered by expected gain per
 This project uses [uv](https://github.com/astral-sh/uv):
 
 ```sh
-uv run pytest          # 61 pass locally; GPU tests and 2 Linux-only memory tests are skipped on macOS
+uv run pytest          # 79 pass locally; GPU tests and 2 Linux-only memory tests are skipped on macOS
 ```
 
 Training runs on Modal, not locally. Authenticate once with `uv run modal token new`.
@@ -92,7 +95,7 @@ uv run python -m cs336_basics.plot_logs artifacts/runs/<name>-log.jsonl docs/v0-
 
 Everything after `--train-args` goes to `cs336_basics.train`. That covers model size, context length,
 batch size, LR schedule, `--max-wall-minutes` and more. Every Modal job goes through a spend
-failsafe: once the estimated total reaches `BUDGET_USD` ($75, in `modal_app.py`), running jobs stop
+failsafe: once the estimated total reaches `BUDGET_USD` ($100, in `modal_app.py`), running jobs stop
 and new ones refuse to start.
 
 To use a trained model from Python:
@@ -102,7 +105,7 @@ from cs336_basics.generate import generate
 from cs336_basics.tokenizer import Tokenizer
 from cs336_basics.train import load_model
 
-model, config = load_model("artifacts/checkpoints/owt-12x768-40k-muon-wsd.pt", device="cpu")  # v2
+model, config = load_model("artifacts/checkpoints/owt-12x768-40k-v3.pt", device="cpu")  # v3
 tok = Tokenizer.from_files("artifacts/tokenizers/owt-32k/vocab.json",
                            "artifacts/tokenizers/owt-32k/merges.txt", ["<|endoftext|>"])
 ids = generate(model, tok.encode("Scientists have discovered"), max_new_tokens=100,
