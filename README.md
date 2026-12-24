@@ -25,10 +25,10 @@ protocol in [Comparing versions](#comparing-versions).
 | v0 (`v0-baseline`) | 3.947 | 51.8 | 4 layers, d_model 512, 12.5M non-embedding params | 328M | 3.3 min, 1× B200 | ~$1 | [docs/v0-baseline.md](docs/v0-baseline.md) |
 | v1 (`v1`) | 3.406 | 30.1 | 12 layers, d_model 768, 85.0M non-embedding params | 1.31B | 31.8 min, 1× B200 | ~$5 | [docs/v1-scale-up.md](docs/v1-scale-up.md) |
 | v2 (`v2`) | 3.346 | 28.4 | Same as v1; Muon optimizer, warmup-stable-decay schedule | 1.31B | 33.7 min, 1× B200 | ~$5 | [docs/v2-muon-wsd.md](docs/v2-muon-wsd.md) |
-| **v3** | **3.338** | 28.2 | Same as v2 plus QK-norm; LR 3e-3; token embedding LR 4.5e-2, no weight decay | 1.31B | 34.9 min, 1× B200 | ~$6 | [docs/v3-embeddings-qknorm.md](docs/v3-embeddings-qknorm.md) |
+| **v3** | **3.334** | 28.1 | Same as v2; token embedding LR 4.5e-2 (30× the peak LR), no weight decay | 1.31B | 32.2 min, 1× B200 | ~$5 | [docs/v3-embeddings-qknorm.md](docs/v3-embeddings-qknorm.md) |
 
 For reference, the CS336 Spring 2026 leaderboard (45 min on 1× B200, evaluated at context 512) has a
-top 5 of 3.04–3.20. v3 used 78% of that time budget, at context 256.
+top 5 of 3.04–3.20. v3 used 72% of that time budget, at context 256.
 
 ## Roadmap
 
@@ -37,9 +37,9 @@ These are ideas from the v0–v3 write-ups, roughly ordered by expected gain per
 - [x] **Use more compute.** Train a GPT-2-small-sized model (~85M non-embedding params) on 1–1.5B tokens within 45 min. Expected val loss ~3.3–3.6. *(v1: 3.406 on 1.31B tokens in 32 min.)*
 - [x] **Optimizer and schedule:** Muon, and warmup-stable-decay with a 40% cooldown to 0. *(v2: 3.346 on the same 1.31B tokens.)*
 - [ ] Weight decay scaled to run length (v1 found 0.1 over-shrinks weights in long runs).
-- [x] **Per-group learning rates:** the token embedding gets 15–30× the peak LR and no weight decay; layer 0's attention stops being uniform. *(v3; −0.034 at 10k.)*
-- [x] **QK-norm** (with LR 3e-3). *(v3: 0.060 better than v2 at 10k combined with the embedding fix, but only 0.008 at 40k; the higher LR doesn't carry over to 40k steps.)*
-- [ ] The embedding fix + QK-norm at LR 1.5e-3 for 40k steps, without the LR change that didn't carry over.
+- [x] **Per-group learning rates:** the token embedding gets 30× the peak LR and no weight decay; layer 0's attention stops being uniform. *(v3: −0.034 at 10k, −0.012 at 40k.)*
+- [ ] Second seeds of v2 and v3 at 40k, to measure run-to-run noise at the scale versions are compared at.
+- [ ] QK-norm on top of v3 at LR 1.5e-3, for 40k steps. *(v3 tried it with LR 3e-3 and the embedding fix: 0.060 better than v2 at 10k, but only 0.008 at 40k, behind the embedding fix alone; the higher LR doesn't carry over.)*
 - [ ] Use the full 45 min (~1.8B tokens at v2's throughput); WSD cooldowns can branch off one long run.
 - [ ] Context length 512.
 - [ ] Throughput, now ~23% MFU: our FlashAttention kernel is in (2–2.6× slower than PyTorch's fused one), `_foreach` optimizer updates, bigger batches.
@@ -105,7 +105,7 @@ from cs336_basics.generate import generate
 from cs336_basics.tokenizer import Tokenizer
 from cs336_basics.train import load_model
 
-model, config = load_model("artifacts/checkpoints/owt-12x768-40k-v3.pt", device="cpu")  # v3
+model, config = load_model("artifacts/checkpoints/owt-12x768-40k-v3-embed30.pt", device="cpu")  # v3
 tok = Tokenizer.from_files("artifacts/tokenizers/owt-32k/vocab.json",
                            "artifacts/tokenizers/owt-32k/merges.txt", ["<|endoftext|>"])
 ids = generate(model, tok.encode("Scientists have discovered"), max_new_tokens=100,

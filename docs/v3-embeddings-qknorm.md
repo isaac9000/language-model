@@ -1,23 +1,26 @@
-# v3: embedding learning rate + QK-norm (OpenWebText LM)
+# v3: a separate learning rate for the token embedding (OpenWebText LM)
 
-v3 keeps v2's model (12 layers × 768, context 256), data, tokenizer and token budget (40k steps,
-1.31B tokens), and changes how two parts of it are trained: the token embedding gets its own,
-much larger learning rate and no weight decay, and queries and keys are RMS-normalized per head
-(QK-norm), which makes a 2× higher peak learning rate pay off. Both changes came from reading v2's
-diagnostics rather than from a list of tricks. Five candidate changes were screened at 10k steps;
-two survived, and together they gained 0.060 at 10k. **At 40k the gain is only 0.008:** most of the
-10k gain came from doubling the learning rate, which costs more over a long constant-LR phase than
-it does in a short one. What does hold at 40k is the change the embedding fix makes to the model:
-layer 0's attention, uniform in v1 and v2, becomes selective.
+v3 keeps v2's model (12 layers × 768, context 256), data, tokenizer, recipe and token budget (40k
+steps, 1.31B tokens), and changes one thing: the token embedding gets its own learning rate, 30× the
+peak LR, and no weight decay. The change came from reading v2's diagnostics rather than from a list
+of tricks: v2's embeddings mostly just decayed from their random start, and layer 0's attention was
+uniform. With the fix, layer 0's attention becomes selective, and v3 is ahead of v2 at every
+validation check through 40k steps, finishing **0.012 better**.
+
+Five candidate changes were screened at 10k steps. Two survived (the embedding fix and QK-norm), and
+together with a doubled learning rate they gained 0.060 at 10k. At 40k that combination gained only
+0.008: the doubled LR costs more over a long constant-LR phase than it does in a short one. The
+embedding fix alone, at v2's LR, did better, so it is v3's recipe. Both 40k gains are only 2–3× a
+noise estimate that rests on a single pair of runs (see [Known limitations](#known-limitations)).
 
 | | |
 |---|---|
-| **Final validation loss** | **3.338** (perplexity 28.2), full OWT validation set, context 256 |
-| vs v2 | 3.346 → 3.338 (−0.008, about 2× run-to-run noise) |
-| Model | Same as v2 plus QK-norm gains (+1.5K parameters): 134.1M total, 85.0M non-embedding |
-| Training | 40,000 steps × 32,768 tokens = 1.31B tokens, 34.9 min on 1× B200 (interrupted at step 12,400 and resumed from 12,000; includes the extra startup) |
-| Final run cost | ~$6.01 (failsafe estimate, an upper bound; both segments) |
-| Cost of this version | ~$28.73 including every experiment below (failsafe estimate) |
+| **Final validation loss** | **3.334** (perplexity 28.1), full OWT validation set, context 256 |
+| vs v2 | 3.346 → 3.334 (−0.012; one seed each) |
+| Model | Same as v2: 134.1M parameters, 85.0M non-embedding |
+| Training | 40,000 steps × 32,768 tokens = 1.31B tokens, 32.2 min on 1× B200 |
+| Final run cost | ~$5.09 (failsafe estimate, an upper bound) |
+| Cost of this version | ~$33.82 including every experiment below (failsafe estimate) |
 | Date | 2026-12-22 to 12-23 |
 
 ![v3 vs v2](v3-embeddings-qknorm/v3-vs-v2.png)
@@ -41,21 +44,21 @@ layer 0's attention, uniform in v1 and v2, becomes selective.
 
 | | v2 | **v3** |
 |---|---|---|
-| Peak LR | 1.5e-3 | **3e-3** |
-| Token embedding LR | = peak LR (1.5e-3) | **15 × peak LR (4.5e-2)** |
+| Token embedding LR | = peak LR (1.5e-3) | **30 × peak LR (4.5e-2)** |
 | Token embedding weight decay | 0.1 | **0** |
-| Queries and keys | as projected | **RMSNorm per head over d_k (learned gain), before RoPE** |
 
-Everything else (model size, context, batch, schedule shape, weight decay on all other matrices,
-Muon settings, data order) is v2's.
+Everything else (model size, context, batch, peak LR 1.5e-3, schedule, weight decay on all other
+matrices, Muon settings, data order) is v2's. QK-norm and a 2× higher peak LR were also run at 40k
+together with the embedding fix ([experiment 5](#5-the-40k-runs)); that came out slightly worse than
+the embedding fix alone, so they're not in the recipe.
 
 **Code:** every change is a flag that defaults off, so v2 reproduces exactly (the snapshot tests
 cover the default model).
 
 | Change | Where | Flag |
 |---|---|---|
-| QK-norm | `transformer.py` (`MultiHeadSelfAttention.qk`) | `--qk-norm` |
 | Separate token-embedding LR and weight decay (own optimizer group with an LR multiplier) | `train.py` | `--embed-lr-mult`, `--no-embed-wd` |
+| QK-norm (tested; in the combined 40k run, not in the recipe) | `transformer.py` (`MultiHeadSelfAttention.qk`) | `--qk-norm` |
 | Gated attention, value residual, logit soft-cap (tested, not adopted) | `transformer.py` | `--attn-gate`, `--value-residual`, `--logit-softcap` |
 | Diagnostics follow the new options; mean gate value per layer | `diagnostics.py` | |
 | `--keys` plots chosen metrics across runs | `plot_logs.py` | |
@@ -102,13 +105,22 @@ targets attention concentration in deep layers; logit soft-capping (Gemma 2) bou
 
 ```sh
 uv run pytest                                                         # 79 pass locally (GPU tests skip)
+uv run modal run --detach modal_app.py::train --dataset owt --run-name owt-12x768-40k-v3-embed30 \
+    --train-args "--num-layers 12 --d-model 768 --num-heads 12 --d-ff 2048 --optimizer muon \
+                  --schedule wsd --decay-frac 0.4 --min-lr 0 --lr 1.5e-3 --max-iters 40000 \
+                  --embed-lr-mult 30 --no-embed-wd"
+uv run modal volume get data runs/owt-12x768-40k-v3-embed30/ckpt.pt artifacts/checkpoints/owt-12x768-40k-v3-embed30.pt
+```
+
+The combined 40k run (experiment 5), and the samples in [Results](#results), which come from it:
+
+```sh
 uv run modal run --detach modal_app.py::train --dataset owt --run-name owt-12x768-40k-v3 \
     --train-args "--num-layers 12 --d-model 768 --num-heads 12 --d-ff 2048 --optimizer muon \
                   --schedule wsd --decay-frac 0.4 --min-lr 0 --lr 3e-3 --max-iters 40000 \
                   --embed-lr-mult 15 --no-embed-wd --qk-norm"
 uv run modal run modal_app.py::sample --run-name owt-12x768-40k-v3 --prompt "The city council voted on Tuesday to" \
     --max-new-tokens 100
-uv run modal volume get data runs/owt-12x768-40k-v3/ckpt.pt artifacts/checkpoints/owt-12x768-40k-v3.pt
 ```
 
 The 10k-step experiments use v2's recipe with `--max-iters 10000` and the flags in each table below;
@@ -193,46 +205,60 @@ keeping the embedding's actual LR at 4.5e-2, the value that won at 1.5e-3.
 **The gains nearly add up** (−0.060 vs −0.066), which makes sense: one acts on the embedding, the
 other on attention. Layer 0's entropy in the combined run is 3.85 and its logits stay under 20.
 
-### 5. The 40k run
+### 5. The 40k runs
 
-The combined recipe at 40k steps, against v2 (periodic validation estimates, then the full
-validation set):
+Two recipes at 40k steps against v2: the combined recipe from experiment 4, and the embedding fix
+alone at v2's LR (embedding ×30, the 10k winner). Periodic validation estimates, then the full
+validation set:
 
 | Step | 2k | 10k | 12k | 20k | 24k | 30k | 35k | 39.5k | **40k (full val)** |
 |---|---|---|---|---|---|---|---|---|---|
 | v2 | 4.394 | 3.828 | 3.799 | 3.736 | 3.714 | 3.517 | 3.412 | 3.337 | **3.346** |
-| **v3** | 4.311 | 3.814 | 3.795 | 3.747 | 3.732 | 3.539 | 3.427 | 3.331 | **3.338** |
-| v3 − v2 | −0.083 | −0.014 | −0.004 | +0.011 | +0.018 | +0.022 | +0.015 | −0.006 | **−0.008** |
+| Combined − v2 | −0.083 | −0.014 | −0.004 | +0.011 | +0.018 | +0.022 | +0.015 | −0.006 | **−0.008** (3.338) |
+| **Embedding fix − v2** | −0.079 | −0.064 | −0.062 | −0.060 | −0.054 | −0.035 | −0.022 | −0.012 | **−0.012** (3.334) |
 
 ![v3 vs v2: embedding and layer 0](v3-embeddings-qknorm/v3-vs-v2-embedding.png)
 
-- **The gain shrinks from 0.060 at 10k to 0.008 at 40k.** v3 leads early, falls behind from about
-  step 13k, trails by up to 0.022 around step 30k (early in the cooldown), and only crosses back
-  below v2 at about step 38.5k.
-- **The likely cause is the LR.** At 3e-3 the loss stays higher through the constant phase, which
-  is 22k steps long at 40k but only 4k at 10k; at 10k the cooldown more than made up for it, at 40k
-  it barely does. v2 saw the same with Muon + cosine at 2e-3. This is an inference: the 40k run
-  changes three things at once, and no 40k run separates them.
-- **The embedding fix holds mechanically.** Layer 0's attention entropy falls steadily to 3.47 (v2:
-  4.47, near-uniform) and its query RMS rises to 1.10 (v2: 0.25). The embedding norm grows to
-  ~31,000 and stops growing when the cooldown starts (v2: decays to 286).
-- **QK-norm bounds the logits less tightly over a long run:** the max attention logit drifts from
-  ~17 to ~31 as the norms' learned gains grow (v2: 26 at the end). Still no gradient spikes.
-- **No overfitting:** final train loss 3.336 vs validation 3.338.
+- **The embedding fix alone is ahead of v2 at every validation check** (every 500 steps). The lead
+  is about 0.06 through the constant-LR phase and shrinks during the cooldown to 0.012. One reading:
+  the embedding problem matters most while v2's embeddings are still mostly random vectors, and by
+  the end of a long run the rest of v2's model has partly made up for it.
+- **The combined recipe's gain shrinks from 0.060 at 10k to 0.008 at 40k.** It leads early, falls
+  behind v2 from about step 13k, trails by up to 0.022 around step 30k (early in the cooldown), and
+  only crosses back below v2 at about step 38.5k.
+- **The higher LR is what didn't carry over.** The two runs use the same embedding LR (4.5e-2); the
+  combined run adds LR 3e-3 and QK-norm, and it's the one that falls behind during the constant
+  phase. At 3e-3 the loss stays higher through that phase, which is 22k steps long at 40k but only
+  4k at 10k; at 10k the cooldown more than made up for it, at 40k it doesn't. v2 saw the same with
+  Muon + cosine at 2e-3. QK-norm at v2's LR hasn't been run at 40k, so whether its 10k gain carries
+  over is still open.
+- **The embedding fix changes layer 0 in both runs.** With the fix alone, layer 0's attention entropy
+  drops to 3.87 by step 3k and ends at 3.64; in the combined run it falls slowly to 3.47; v2 stays at
+  4.47 (uniform is 4.56). Layer 0's query RMS ends at 0.92 and 1.10 (v2: 0.25). The embedding norm
+  grows to ~29,000 and ~31,000 and stops growing when the cooldown starts (v2: decays to 286).
+- **Attention logits stay bounded without QK-norm:** v3's max attention logit ends at 30 (peak over
+  the run 45; v2: 26 and 64). With QK-norm, the combined run's drifts from ~17 to ~31 as the norms'
+  learned gains grow. No gradient spikes in any run.
+- **No overfitting:** v3's last logged train loss is 3.342 against validation 3.334 (combined: 3.336
+  vs 3.338).
 
 ![v3 diagnostics](v3-embeddings-qknorm/v3-diagnostics.png)
+
+The combined run's per-layer diagnostics are in [`combined-40k-diagnostics.png`](v3-embeddings-qknorm/combined-40k-diagnostics.png).
 
 ## Results
 
 | Version / run | Changes | Tokens | Final val loss | Training | Cost |
 |---|---|---|---|---|---|
 | v2 | Muon 1.5e-3, WSD 40% to 0 | 1.31B | 3.346 | 33.7 min | $5.36 |
-| **v3** | **v2 + QK-norm, LR 3e-3, embedding LR 4.5e-2 without weight decay** | **1.31B** | **3.338** | **34.9 min** | **$6.01** |
+| Combined (experiment 5) | v2 + QK-norm, LR 3e-3, embedding LR 4.5e-2 without weight decay | 1.31B | 3.338 | 34.9 min | $6.01 |
+| **v3** | **v2 + embedding LR 4.5e-2 (30× peak) without weight decay** | **1.31B** | **3.334** | **32.2 min** | **$5.09** |
 
-v3's time and cost include one extra startup from the interruption. In bits per byte
-(loss / ln 2 / 4.37 bytes per token): v2 1.105, v3 1.102.
+The combined run's time and cost include one extra startup from its interruption. In bits per byte
+(loss / ln 2 / 4.37 bytes per token): v2 1.105, combined 1.102, v3 1.101.
 
-**Sample** (temperature 0.8, top-p 0.95, seed 0, prompt in bold; first of three):
+**Sample from the combined run** (generated before the embedding-only run existed; temperature 0.8,
+top-p 0.95, seed 0, prompt in bold; first of three):
 
 > **The city council voted on Tuesday to** approve the bill, which would allow drivers to stop cars within 10 miles of their destination without a fine, but not by a traffic violation.
 > “We will not allow the drivers to stop themselves,” councilmember Frank O’Brien said.
@@ -240,8 +266,8 @@ v3's time and cost include one extra startup from the interruption. In bits per 
 
 As with v2: news structure, a named speaker, quotes, and logic that doesn't hold together. The
 other two (a $5 billion "Project Zero" traffic plan whose figure stays consistent across two
-sentences, and a fine "on the accused" who turns out to be the one shot) read the same; a 0.008
-loss difference isn't visible in samples. All three are in [`v3-embeddings-qknorm/samples.txt`](v3-embeddings-qknorm/samples.txt).
+sentences, and a fine "on the accused" who turns out to be the one shot) read the same; differences
+of 0.01 in loss aren't visible in samples. All three are in [`v3-embeddings-qknorm/samples.txt`](v3-embeddings-qknorm/samples.txt).
 
 ## Timing and throughput
 
@@ -260,7 +286,8 @@ normalizations per layer, not fused into the attention kernel), soft-capping ~10
 pass over the 128 × 256 × 32K logits). The embedding fix adds no computation (it only changes an
 LR); its runs measured 1–3% below the v2-recipe runs, within the machine-to-machine spread.
 
-At 40k: median 697K tok/s vs v2's 716K (−3%, mostly QK-norm), peak memory 26.9 GB vs 25.6 GB.
+At 40k: v3 median 720K tok/s (v2: 716K) and peak memory 25.6 GB, the same as v2. The combined run:
+697K tok/s (−3%, mostly QK-norm) and 26.9 GB.
 
 ## Cost
 
@@ -271,21 +298,22 @@ bounds; Modal's actual billing has run about a quarter lower.
 |---|---|
 | Screen: 6 runs at 10k (each in two segments after the interruption) | $15.20 |
 | Second batch at 10k: combined, LR 3e-3 control, embedding ×10 and ×100 | $7.47 |
-| **v3 40k run (two segments)** | **$6.01** |
+| Combined 40k run (two segments) | $6.01 |
+| **v3 40k run (embedding fix)** | **$5.09** |
 | Sampling (L4) | $0.05 |
-| **Total for v3** | **~$28.73** |
+| **Total for v3** | **~$33.82** |
 
-Project total: $84.39 on the ledger; Modal billed $63.07 up to the latest complete hour.
+Project total: $89.48 on the ledger. Modal had billed $63.07 before the embedding-only 40k run.
 
 ## Problems hit
 
 1. **Runs were cancelled partway through, twice.** At 19:16 PST all six screening runs received a
    cancellation signal from Modal within three seconds of each other (between steps 6,150 and
-   8,050), and at 23:30 the 40k run did too (step 12,400). It wasn't the spend failsafe. The most
+   8,050), and at 23:30 the combined 40k run did too (step 12,400). It wasn't the spend failsafe. The most
    likely cause is the local launcher disconnecting (the laptop sleeping or losing its connection),
    not confirmed. Each run had committed its checkpoint, so every run resumed under the same name
-   from its last 1000-step checkpoint; the resumed 40k launch was wrapped in `caffeinate -i` and
-   finished uninterrupted. Training resumes reproduce uninterrupted runs exactly
+   from its last 1000-step checkpoint; the resumed 40k launch, and the embedding-only 40k run,
+   were wrapped in `caffeinate -i` and finished uninterrupted. Training resumes reproduce uninterrupted runs exactly
    (`tests/test_train.py`), so the results stand; the logs contain the replayed steps twice (plots
    use the later record), and the screening runs' logged training times cover only the last segment.
 2. **A finished run's container stayed up for a few minutes** after its job returned (Modal's idle
@@ -294,14 +322,16 @@ Project total: $84.39 on the ledger; Modal billed $63.07 up to the latest comple
 
 ## Known limitations
 
-- **One seed per configuration.** The gated-attention gain (−0.008) is about 2× the noise; the
-  adopted changes are 4–15× the noise.
-- **The 40k run changes three things at once** (QK-norm, LR, embedding LR and weight decay). The
-  10k controls separate them at 10k; at 40k, "the LR is what didn't transfer" is an inference.
-- **The 10k screen over-predicted again:** −0.060 at 10k became −0.008 at 40k (Muon in v2:
-  −0.05 → −0.016). Gains that depend on the LR schedule shouldn't be trusted from 10k runs.
-- **The embedding LR was swept at LR 1.5e-3 only;** the combined run assumes the embedding's absolute
-  LR (4.5e-2), not its multiplier, is what matters.
+- **One seed per configuration, and a weak noise estimate.** The ±0.004 figure comes from a single
+  pair of runs (v0 and its retrain in v1, at 4 × 512 and 10k steps, which also differed in code).
+  v3's −0.012 at 40k is about 3× that and the combined run's −0.008 about 2×; neither is established
+  without a second seed. The 10k gains of the embedding fix (−0.034) and the combined recipe (−0.060)
+  are well above any plausible noise, and so is the change to layer 0's attention.
+- **QK-norm at 40k was only run together with LR 3e-3,** so its effect at 40k on its own is unknown.
+- **The 10k screen over-predicted again:** the embedding fix went from −0.034 at 10k to −0.012 at 40k,
+  the combined recipe from −0.060 to −0.008 (Muon in v2: −0.05 → −0.016). Gains measured at 10k
+  shrink at 40k, and ones that depend on the LR can disappear.
+- **The embedding LR was swept at 10k only, at LR 1.5e-3;** at 40k only ×30 was run.
 - **Gated attention used a single scalar per head;** the paper's best variant gates every dimension
   (+7M parameters), excluded here to keep parameter count fixed.
 - **The embedding init (std 1) is unchanged;** a smaller init at the old LR might work as well, and
@@ -310,17 +340,18 @@ Project total: $84.39 on the ledger; Modal billed $63.07 up to the latest comple
 
 ## Ideas for v4
 
-In order of what the 40k result points to:
+In order of what the 40k results point to:
 
-1. **The embedding fix + QK-norm at v2's LR (1.5e-3) at 40k** (~$5.40). Of the 10k gains, these two
-   were the ones that didn't depend on the LR (−0.034 and −0.017 at 1.5e-3); this run tests whether
-   they hold at 40k without the LR change that didn't transfer.
-2. **A better proxy than 10k steps.** Twice now a 10k ranking hasn't survived 40k. Options: 20k-step
+1. **Second seeds of v2 and v3 at 40k** (~$10). This settles whether v3's −0.012 is real, and gives a
+   noise estimate at the scale every later comparison is made at.
+2. **QK-norm on top of v3 at 40k** (~$5.40): v3 plus QK-norm at LR 1.5e-3, the one 10k gain (−0.017)
+   not yet tested at 40k without the LR change that didn't carry over.
+3. **A better proxy than 10k steps.** Twice now a 10k ranking hasn't survived 40k. Options: 20k-step
    screens, or (with WSD) one long constant-LR run with cooldowns branched off it at several points,
    which shows how a change's gain scales with run length for little extra cost.
-3. **Per-group LRs more generally:** the LM head and the norm gains still share the peak LR; the
+4. **Per-group LRs more generally:** the LM head and the norm gains still share the peak LR; the
    embedding result suggests that's worth sweeping too.
-4. **Gated attention with a gate per dimension** (the paper's best variant, +7M parameters), if a
+5. **Gated attention with a gate per dimension** (the paper's best variant, +7M parameters), if a
    small parameter increase is acceptable; the per-head version's gain was weak.
-5. **Throughput** (PyTorch's fused attention, a fused QK-norm): no loss gain at a fixed step count,
+6. **Throughput** (PyTorch's fused attention, a fused QK-norm): no loss gain at a fixed step count,
    but cheaper experiments.
